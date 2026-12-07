@@ -662,7 +662,37 @@ typedef struct dspsys
 	pthread_mutex_t m_in_processing;
 	// Random number and related
 	uint64_t rndstate[2];
+	// Host integration (zeroed = legacy behaviour)
+	// Non-zero: the core chain applies only smooth volume; the host runs post
+	// gain and the limiter after its own stages via JamesDSPOutputControl().
+	int deferOutputControl;
+	// Optional per-stage timing callback (stage = JdspStage, ns = wall time).
+	void (*profileHook)(void *ctx, int stage, uint64_t ns);
+	void *profileCtx;
 } JamesDSPLib;
+// Stage ids reported to profileHook, in processing order
+enum JdspStage
+{
+	JDSP_STAGE_TUBE = 0,
+	JDSP_STAGE_NOS_R2R,
+	JDSP_STAGE_HARMONIC,
+	JDSP_STAGE_SUBHARMONIC,
+	JDSP_STAGE_COMPANDER,
+	JDSP_STAGE_BASS_BOOST,
+	JDSP_STAGE_MULTI_EQ,
+	JDSP_STAGE_GRAPHIC_EQ,
+	JDSP_STAGE_CONVOLVER,
+	JDSP_STAGE_DDC,
+	JDSP_STAGE_LIVEPROG,
+	JDSP_STAGE_CROSSFEED,
+	JDSP_STAGE_STEREO_WIDE,
+	JDSP_STAGE_REVERB,
+	JDSP_STAGE_OUTPUT_GAIN,
+	JDSP_STAGE_LIMITER,
+	JDSP_STAGE_COUNT
+};
+// Post gain + limiter on interleaved stereo float, for hosts that set deferOutputControl
+extern void JamesDSPOutputControl(JamesDSPLib *jdsp, float *interleaved, size_t frames);
 // JamesDSP controller
 extern void JamesDSPGlobalMemoryAllocation();
 extern void JamesDSPGlobalMemoryDeallocation();

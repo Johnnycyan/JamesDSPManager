@@ -341,20 +341,98 @@ void jdsp_unlock(JamesDSPLib *jdsp)
 		pthread_mutex_unlock(&jdsp->m_in_processing);
 }
 // Process
+static inline uint64_t jdsp_now_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+/* Runs one stage, timed through profileHook when a host installed one. */
+#define JDSP_STAGE(stage, stmt)                                                    \
+	do {                                                                           \
+		if (jdsp->profileHook) {                                                   \
+			const uint64_t _t0 = jdsp_now_ns();                                    \
+			stmt;                                                                  \
+			jdsp->profileHook(jdsp->profileCtx, (stage), jdsp_now_ns() - _t0);     \
+		} else {                                                                   \
+			stmt;                                                                  \
+		}                                                                          \
+	} while (0)
+/* Post gain and peak limiter on one stereo sample pair (shared by both output paths). */
+static inline void JamesDSPLimit(JamesDSPLib *jdsp, float *xL, float *xR)
+{
+	float rect1 = fabsf(*xL);
+	float rect2 = fabsf(*xR);
+	float maxLR = max(rect1, rect2);
+	if (maxLR < jdsp->limiter.threshold)
+		maxLR = jdsp->limiter.threshold;
+	if (maxLR > jdsp->limiter.envOverThreshold)
+		jdsp->limiter.envOverThreshold = maxLR;
+	else
+		jdsp->limiter.envOverThreshold = maxLR + jdsp->limiter.relCoef * (jdsp->limiter.envOverThreshold - maxLR);
+	float gR = jdsp->limiter.threshold / jdsp->limiter.envOverThreshold;
+	*xL *= gR;
+	*xR *= gR;
+}
+static void JamesDSPOutputStage(JamesDSPLib *jdsp, size_t n)
+{
+	// Smooth volume stays unconditional (root-mode volume control); the output
+	// control switch gates the user-facing post gain and limiter. A host that set
+	// deferOutputControl applies those itself, after its own stages, through
+	// JamesDSPOutputControl(), so the limiter is the last thing the signal meets.
+	const int limitHere = jdsp->outputControlEnabled && !jdsp->deferOutputControl;
+	float outGain = jdsp->smoothVolumeGain;
+	if (limitHere)
+		outGain *= jdsp->postGain;
+	for (size_t i = 0; i < n; i++)
+	{
+		float xL = jdsp->tmpBuffer[0][i] * outGain;
+		float xR = jdsp->tmpBuffer[1][i] * outGain;
+		// A non-finite sample latched the limiter for good: once its envelope
+		// is Inf the gain is 0 (silence) and once it is NaN every sample out
+		// is NaN, and nothing but a new engine reset it. Drop it here, before
+		// the limiter sees it.
+		if (!isfinite(xL)) xL = 0.0f;
+		if (!isfinite(xR)) xR = 0.0f;
+		if (limitHere)
+			JamesDSPLimit(jdsp, &xL, &xR);
+		jdsp->tmpBuffer[0][i] = xL;
+		jdsp->tmpBuffer[1][i] = xR;
+	}
+}
+void JamesDSPOutputControl(JamesDSPLib *jdsp, float *interleaved, size_t frames)
+{
+	if (!jdsp->outputControlEnabled)
+		return;
+	const uint64_t t0 = jdsp->profileHook ? jdsp_now_ns() : 0;
+	const float postGain = jdsp->postGain;
+	for (size_t i = 0; i < frames; i++)
+	{
+		float xL = interleaved[2 * i] * postGain;
+		float xR = interleaved[2 * i + 1] * postGain;
+		if (!isfinite(xL)) xL = 0.0f;
+		if (!isfinite(xR)) xR = 0.0f;
+		JamesDSPLimit(jdsp, &xL, &xR);
+		interleaved[2 * i] = xL;
+		interleaved[2 * i + 1] = xR;
+	}
+	if (jdsp->profileHook)
+		jdsp->profileHook(jdsp->profileCtx, JDSP_STAGE_LIMITER, jdsp_now_ns() - t0);
+}
 void JamesDSPProcess(JamesDSPLib *jdsp, size_t n)
 {
 	// Analog modelling
 	if (jdsp->tubeEnabled)
-		VacuumTubeProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_TUBE, VacuumTubeProcess(jdsp, n));
 	// NOS R2R Simulator
 	if (jdsp->nosR2REnabled)
-		NosR2RProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_NOS_R2R, NosR2RProcess(jdsp, n));
 	// Harmonic Expander
 	if (jdsp->harmonicExpanderEnabled)
-		HarmonicExpanderProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_HARMONIC, HarmonicExpanderProcess(jdsp, n));
 	// Sub-Harmonic Expander
 	if (jdsp->subHarmonicExpanderEnabled)
-		SubHarmonicExpanderProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_SUBHARMONIC, SubHarmonicExpanderProcess(jdsp, n));
 	// Input / Compressor
 	// Locked: a settings change re-runs FFTCompanderInit on this state
 	// (transform, lengths, windows, function pointer), and a block
@@ -362,35 +440,35 @@ void JamesDSPProcess(JamesDSPLib *jdsp, size_t n)
 	// with the new lengths and read gigabytes out of bounds.
 	jdsp_lock(jdsp);
 	if (jdsp->compEnabled)
-		CompressorProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_COMPANDER, CompressorProcess(jdsp, n));
 	jdsp_unlock(jdsp);
 	// IIR bass boost
 	if (jdsp->bassBoostEnabled)
-		BassBoostProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_BASS_BOOST, BassBoostProcess(jdsp, n));
 	// Equalizer
 	// Locked: the convolver is rebuilt and refreshed from the settings
 	// thread, and a block must not run through it halfway.
 	jdsp_lock(jdsp);
 	if (jdsp->equalizerEnabled)
-		MultimodalEqualizerProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_MULTI_EQ, MultimodalEqualizerProcess(jdsp, n));
 	jdsp_unlock(jdsp);
 	// Arbitrary magnitude eq
 	// Locked for the same reason as the equalizer above.
 	jdsp_lock(jdsp);
 	if (jdsp->arbitraryMagEnabled)
-		ArbitraryResponseEqualizerProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_GRAPHIC_EQ, ArbitraryResponseEqualizerProcess(jdsp, n));
 	jdsp_unlock(jdsp);
 	jdsp_lock(jdsp);
 	// Convolver
 	if (jdsp->convolverEnabled)
 		if (jdsp->conv.process)
-			jdsp->conv.process(jdsp, n);
+			JDSP_STAGE(JDSP_STAGE_CONVOLVER, jdsp->conv.process(jdsp, n));
 	// Viper DDC
 	if (jdsp->ddcEnabled)
-		DDCProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_DDC, DDCProcess(jdsp, n));
 	// Live programmable
 	if (jdsp->liveprogEnabled)
-		LiveProgProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_LIVEPROG, LiveProgProcess(jdsp, n));
 	jdsp_unlock(jdsp);
 	// BS2B
 	// Locked like the convolver: CrossfeedEnable frees and rebuilds these
@@ -398,152 +476,20 @@ void JamesDSPProcess(JamesDSPLib *jdsp, size_t n)
 	// them meanwhile read freed memory or a null pointer.
 	jdsp_lock(jdsp);
 	if (jdsp->crossfeedEnabled)
-		CrossfeedProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_CROSSFEED, CrossfeedProcess(jdsp, n));
 	jdsp_unlock(jdsp);
 	// Stereo widening
 	if (jdsp->sterEnhEnabled)
-		StereoEnhancementProcess(jdsp, n);
+		JDSP_STAGE(JDSP_STAGE_STEREO_WIDE, StereoEnhancementProcess(jdsp, n));
 	// Reverb
 	if (jdsp->reverbEnabled)
-		ReverbProcess(jdsp, n);
-	// Output. Smooth volume stays unconditional (root-mode volume control);
-	// the output control switch gates the user-facing post gain and limiter.
-	float outGain = jdsp->smoothVolumeGain;
-	if (jdsp->outputControlEnabled)
-		outGain *= jdsp->postGain;
-	for (size_t i = 0; i < n; i++)
-	{
-		float xL = jdsp->tmpBuffer[0][i] * outGain;
-		float xR = jdsp->tmpBuffer[1][i] * outGain;
-		// A non-finite sample latched the limiter for good: once its envelope
-		// is Inf the gain is 0 (silence) and once it is NaN every sample out
-		// is NaN, and nothing but a new engine reset it. Drop it here, before
-		// the limiter sees it.
-		if (!isfinite(xL)) xL = 0.0f;
-		if (!isfinite(xR)) xR = 0.0f;
-		if (jdsp->outputControlEnabled)
-		{
-			float rect1 = fabsf(xL);
-			float rect2 = fabsf(xR);
-			float maxLR = max(rect1, rect2);
-			if (maxLR < jdsp->limiter.threshold)
-				maxLR = jdsp->limiter.threshold;
-			if (maxLR > jdsp->limiter.envOverThreshold)
-				jdsp->limiter.envOverThreshold = maxLR;
-			else
-				jdsp->limiter.envOverThreshold = maxLR + jdsp->limiter.relCoef * (jdsp->limiter.envOverThreshold - maxLR);
-			float gR = jdsp->limiter.threshold / jdsp->limiter.envOverThreshold;
-			jdsp->tmpBuffer[0][i] = xL * gR;
-			jdsp->tmpBuffer[1][i] = xR * gR;
-		}
-		else
-		{
-			jdsp->tmpBuffer[0][i] = xL;
-			jdsp->tmpBuffer[1][i] = xR;
-		}
-	}
+		JDSP_STAGE(JDSP_STAGE_REVERB, ReverbProcess(jdsp, n));
+	// Output
+	JDSP_STAGE(JDSP_STAGE_OUTPUT_GAIN, JamesDSPOutputStage(jdsp, n));
 }
 void JamesDSPProcessCheckBenchmarkReady(JamesDSPLib *jdsp, size_t n)
 {
-	// Analog modelling
-	if (jdsp->tubeEnabled)
-		VacuumTubeProcess(jdsp, n);
-	// NOS R2R Simulator
-	if (jdsp->nosR2REnabled)
-		NosR2RProcess(jdsp, n);
-	// Harmonic Expander
-	if (jdsp->harmonicExpanderEnabled)
-		HarmonicExpanderProcess(jdsp, n);
-	// Sub-Harmonic Expander
-	if (jdsp->subHarmonicExpanderEnabled)
-		SubHarmonicExpanderProcess(jdsp, n);
-	// Input / Compressor
-	// Locked: a settings change re-runs FFTCompanderInit on this state
-	// (transform, lengths, windows, function pointer), and a block
-	// running on the half-built result jumped through a stale pointer
-	// with the new lengths and read gigabytes out of bounds.
-	jdsp_lock(jdsp);
-	if (jdsp->compEnabled)
-		CompressorProcess(jdsp, n);
-	jdsp_unlock(jdsp);
-	// IIR bass boost
-	if (jdsp->bassBoostEnabled)
-		BassBoostProcess(jdsp, n);
-	// Equalizer
-	// Locked: the convolver is rebuilt and refreshed from the settings
-	// thread, and a block must not run through it halfway.
-	jdsp_lock(jdsp);
-	if (jdsp->equalizerEnabled)
-		MultimodalEqualizerProcess(jdsp, n);
-	jdsp_unlock(jdsp);
-	// Arbitrary magnitude eq
-	// Locked for the same reason as the equalizer above.
-	jdsp_lock(jdsp);
-	if (jdsp->arbitraryMagEnabled)
-		ArbitraryResponseEqualizerProcess(jdsp, n);
-	jdsp_unlock(jdsp);
-	jdsp_lock(jdsp);
-	// Convolver
-	if (jdsp->convolverEnabled)
-		if (jdsp->conv.process)
-			jdsp->conv.process(jdsp, n);
-	// Viper DDC
-	if (jdsp->ddcEnabled)
-		DDCProcess(jdsp, n);
-	// Live programmable
-	if (jdsp->liveprogEnabled)
-		LiveProgProcess(jdsp, n);
-	jdsp_unlock(jdsp);
-	// BS2B
-	// Locked like the convolver: CrossfeedEnable frees and rebuilds these
-	// convolvers from the settings thread, and a block running through
-	// them meanwhile read freed memory or a null pointer.
-	jdsp_lock(jdsp);
-	if (jdsp->crossfeedEnabled)
-		CrossfeedProcess(jdsp, n);
-	jdsp_unlock(jdsp);
-	// Stereo widening
-	if (jdsp->sterEnhEnabled)
-		StereoEnhancementProcess(jdsp, n);
-	// Reverb
-	if (jdsp->reverbEnabled)
-		ReverbProcess(jdsp, n);
-	// Output. Smooth volume stays unconditional (root-mode volume control);
-	// the output control switch gates the user-facing post gain and limiter.
-	float outGain = jdsp->smoothVolumeGain;
-	if (jdsp->outputControlEnabled)
-		outGain *= jdsp->postGain;
-	for (size_t i = 0; i < n; i++)
-	{
-		float xL = jdsp->tmpBuffer[0][i] * outGain;
-		float xR = jdsp->tmpBuffer[1][i] * outGain;
-		// A non-finite sample latched the limiter for good: once its envelope
-		// is Inf the gain is 0 (silence) and once it is NaN every sample out
-		// is NaN, and nothing but a new engine reset it. Drop it here, before
-		// the limiter sees it.
-		if (!isfinite(xL)) xL = 0.0f;
-		if (!isfinite(xR)) xR = 0.0f;
-		if (jdsp->outputControlEnabled)
-		{
-			float rect1 = fabsf(xL);
-			float rect2 = fabsf(xR);
-			float maxLR = max(rect1, rect2);
-			if (maxLR < jdsp->limiter.threshold)
-				maxLR = jdsp->limiter.threshold;
-			if (maxLR > jdsp->limiter.envOverThreshold)
-				jdsp->limiter.envOverThreshold = maxLR;
-			else
-				jdsp->limiter.envOverThreshold = maxLR + jdsp->limiter.relCoef * (jdsp->limiter.envOverThreshold - maxLR);
-			float gR = jdsp->limiter.threshold / jdsp->limiter.envOverThreshold;
-			jdsp->tmpBuffer[0][i] = xL * gR;
-			jdsp->tmpBuffer[1][i] = xR * gR;
-		}
-		else
-		{
-			jdsp->tmpBuffer[0][i] = xL;
-			jdsp->tmpBuffer[1][i] = xR;
-		}
-	}
+	JamesDSPProcess(jdsp, n);
 	if (benchmarkCompletionFlag == 1)
 	{
 #ifdef DEBUG
